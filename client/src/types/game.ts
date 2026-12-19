@@ -11,24 +11,29 @@ export interface ArenaBounds {
   size: number;
 }
 
+export type ObjectRole = "terminal" | "safe" | "npc";
+export type ThemeAccent = "cyan" | "amber" | "violet" | "emerald" | "rose";
+
 export interface InteractiveObject {
-  id: "safe" | "terminal" | "vance";
-  name: "Locked Safe" | "Research Terminal" | "Suspect Dr. Vance";
-  role: "safe" | "terminal" | "npc";
+  id: ObjectRole;
+  name: string;
+  role: ObjectRole;
   x: number;
   y: number;
   width: number;
   height: number;
   description: string;
+  suggestedPrompts: string[];
 }
 
 export interface ExitDoor {
   id: "exit_door";
-  name: "Exit Door";
+  name: string;
   x: number;
   y: number;
   width: number;
   height: number;
+  description: string;
 }
 
 export interface NarrationEntry {
@@ -45,10 +50,15 @@ export interface NarrationEntry {
 }
 
 export interface GameState {
+  scenarioId: string;
+  title: string;
+  themeAccent: ThemeAccent;
+  roomLabel: string;
   storyIntro: string;
   inventory: string[];
   doorUnlocked: boolean;
   npcMood: string;
+  npcName: string;
   objects: InteractiveObject[];
   exitDoor: ExitDoor;
   narrationLog: NarrationEntry[];
@@ -56,6 +66,7 @@ export interface GameState {
 
 export interface ActionProcessingState {
   active: boolean;
+  kind: "action" | "scenario" | null;
   playerId: string | null;
   playerLabel: string | null;
   targetName: string | null;

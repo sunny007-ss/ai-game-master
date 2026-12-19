@@ -8,6 +8,7 @@ import type {
   GameState,
   InteractableTarget,
   PlayerState,
+  ThemeAccent,
 } from "@/types/game";
 
 interface InitPayload {
@@ -38,26 +39,63 @@ const SERVER_URL = process.env.NEXT_PUBLIC_SERVER_URL ?? "http://localhost:4000"
 
 const KEY_CODES = new Set(["KeyW", "KeyA", "KeyS", "KeyD"]);
 
-const QUICK_PROMPTS: Record<string, string[]> = {
-  "Research Terminal": [
-    "Inspect the latest lockdown logs",
-    "Check who triggered the seal",
-    "Scan for emergency override notes",
-  ],
-  "Suspect Dr. Vance": [
-    "What happened when the lockdown started?",
-    "Are you hiding something about the breach?",
-    "How do we get the Exit Door open?",
-  ],
-  "Locked Safe": [
-    "Examine the keypad closely",
-    "Check for fingerprints on the dial",
-    "Test the latch and listen for clues",
-  ],
-  "Exit Door": [
-    "Test the blast door seal",
-    "Check what the card reader expects",
-  ],
+const EXIT_QUICK_PROMPTS = [
+  "Test the exit seal",
+  "Check what opens the exit",
+  "Use your recovered item to unlock it",
+];
+
+const ACCENT_PALETTE: Record<
+  ThemeAccent,
+  {
+    primary: string;
+    primarySoft: string;
+    border: string;
+    badgeClass: string;
+    bg: string;
+    textLight: string;
+  }
+> = {
+  cyan: {
+    primary: "#38bdf8",
+    primarySoft: "rgba(56, 189, 248, 0.25)",
+    border: "#0ea5e9",
+    badgeClass: "bg-cyan-500/15 text-cyan-300 ring-cyan-500/30",
+    bg: "#0b1120",
+    textLight: "#bae6fd",
+  },
+  amber: {
+    primary: "#fbbf24",
+    primarySoft: "rgba(251, 191, 36, 0.22)",
+    border: "#d97706",
+    badgeClass: "bg-amber-500/15 text-amber-300 ring-amber-500/30",
+    bg: "#14100a",
+    textLight: "#fde68a",
+  },
+  violet: {
+    primary: "#a78bfa",
+    primarySoft: "rgba(167, 139, 250, 0.24)",
+    border: "#7c3aed",
+    badgeClass: "bg-violet-500/15 text-violet-300 ring-violet-500/30",
+    bg: "#110d1e",
+    textLight: "#ddd6fe",
+  },
+  emerald: {
+    primary: "#34d399",
+    primarySoft: "rgba(52, 211, 153, 0.22)",
+    border: "#059669",
+    badgeClass: "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30",
+    bg: "#091513",
+    textLight: "#a7f3d0",
+  },
+  rose: {
+    primary: "#fb7185",
+    primarySoft: "rgba(251, 113, 133, 0.22)",
+    border: "#e11d48",
+    badgeClass: "bg-rose-500/15 text-rose-300 ring-rose-500/30",
+    bg: "#160b10",
+    textLight: "#fecdd3",
+  },
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -84,7 +122,7 @@ function getMoodColor(mood: string): string {
     lower.includes("calm") ||
     lower.includes("trust")
   ) {
-    return "#34d399"; // emerald
+    return "#34d399";
   }
   if (
     lower.includes("hostil") ||
@@ -93,7 +131,7 @@ function getMoodColor(mood: string): string {
     lower.includes("alarm") ||
     lower.includes("panic")
   ) {
-    return "#fb7185"; // rose
+    return "#fb7185";
   }
   if (
     lower.includes("anx") ||
@@ -102,9 +140,9 @@ function getMoodColor(mood: string): string {
     lower.includes("guilt") ||
     lower.includes("shaken")
   ) {
-    return "#fbbf24"; // amber
+    return "#fbbf24";
   }
-  return "#94a3b8"; // slate
+  return "#94a3b8";
 }
 
 function findNearestTarget(
@@ -132,8 +170,8 @@ function findNearestTarget(
       x: gameState.exitDoor.x,
       y: gameState.exitDoor.y + 18,
       description: gameState.doorUnlocked
-        ? "Containment seal disengaged. The path out is open!"
-        : "Sealed blast door. Requires the Master Exit Keycard.",
+        ? "The exit is open! You escaped!"
+        : gameState.exitDoor.description,
       isDoor: true,
     },
   ];
@@ -185,6 +223,7 @@ export default function GameCanvas() {
   const nearestTargetRef = useRef<InteractableTarget | null>(null);
   const processingRef = useRef<ActionProcessingState>({
     active: false,
+    kind: null,
     playerId: null,
     playerLabel: null,
     targetName: null,
@@ -203,6 +242,7 @@ export default function GameCanvas() {
   const [messageInput, setMessageInput] = useState("");
   const [processing, setProcessing] = useState<ActionProcessingState>({
     active: false,
+    kind: null,
     playerId: null,
     playerLabel: null,
     targetName: null,
@@ -212,6 +252,13 @@ export default function GameCanvas() {
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [gameState?.narrationLog.length, processing.active]);
+
+  // Clear selected target when a brand-new scenario replaces object names
+  useEffect(() => {
+    setSelectedTargetName(null);
+    setMessageInput("");
+    setActionError(null);
+  }, [gameState?.scenarioId]);
 
   useEffect(() => {
     const syncPlayerList = () => {
@@ -255,6 +302,22 @@ export default function GameCanvas() {
       const me = nextMap.get(payload.selfId);
       lastSentRef.current = me ? { x: Math.round(me.x), y: Math.round(me.y) } : null;
 
+      syncPlayerList();
+    });
+
+    socket.on("players:reset", (players: PlayerState[]) => {
+      const nextMap = new Map<string, PlayerState>();
+      for (const player of players) {
+        nextMap.set(player.id, { ...player });
+      }
+      playersRef.current = nextMap;
+
+      const myId = selfIdRef.current;
+      const me = myId ? nextMap.get(myId) : undefined;
+      lastSentRef.current = me ? { x: Math.round(me.x), y: Math.round(me.y) } : null;
+
+      pressedKeysRef.current.clear();
+      setActiveKeys([]);
       syncPlayerList();
     });
 
@@ -310,7 +373,7 @@ export default function GameCanvas() {
 
       if (event.code === "KeyE") {
         const currentNearest = nearestTargetRef.current;
-        if (currentNearest) {
+        if (currentNearest && !processingRef.current.active) {
           event.preventDefault();
           clearKeys();
           setSelectedTargetName(currentNearest.name);
@@ -370,30 +433,35 @@ export default function GameCanvas() {
       ctx.stroke();
     };
 
-    const drawLabWalls = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    const drawRoomWalls = (
+      ctx: CanvasRenderingContext2D,
+      width: number,
+      height: number,
+      accent: (typeof ACCENT_PALETTE)[ThemeAccent],
+      roomLabel: string
+    ) => {
+      ctx.strokeStyle = accent.primarySoft;
       ctx.lineWidth = 4;
       ctx.strokeRect(2, 2, width - 4, height - 4);
 
-      // Subtle floor zone markings
       ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
       ctx.setLineDash([6, 6]);
       ctx.lineWidth = 1;
       ctx.strokeRect(48, 70, width - 96, height - 104);
       ctx.setLineDash([]);
 
-      // Room watermark
-      ctx.fillStyle = "rgba(148, 163, 184, 0.07)";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.08)";
       ctx.font = "700 18px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("BIO-LAB // SECTOR 07", width / 2, height / 2 + 12);
+      ctx.fillText(roomLabel, width / 2, height / 2 + 12);
     };
 
     const drawExitDoor = (
       ctx: CanvasRenderingContext2D,
       state: GameState,
       isNearest: boolean,
+      accent: (typeof ACCENT_PALETTE)[ThemeAccent],
       now: number
     ) => {
       const door = state.exitDoor;
@@ -402,22 +470,19 @@ export default function GameCanvas() {
       const top = door.y - door.height / 2;
       const pulse = 0.55 + 0.45 * Math.sin(now / 320);
 
-      // Caution stripe mat in front of door
       ctx.fillStyle = unlocked
         ? "rgba(16, 185, 129, 0.12)"
         : "rgba(244, 63, 94, 0.08)";
       ctx.fillRect(left - 8, top + door.height, door.width + 16, 18);
 
-      // Door frame
       drawRoundedRect(ctx, left - 6, top - 2, door.width + 12, door.height + 6, 4);
       ctx.fillStyle = "#1e293b";
       ctx.fill();
       ctx.lineWidth = isNearest ? 2.5 : 1.5;
-      ctx.strokeStyle = unlocked ? "#34d399" : isNearest ? "#38bdf8" : "#64748b";
+      ctx.strokeStyle = unlocked ? "#34d399" : isNearest ? accent.primary : "#64748b";
       ctx.stroke();
 
       if (unlocked) {
-        // Parted blast doors showing emerald exit glow
         const grad = ctx.createLinearGradient(left, top, left, top + door.height);
         grad.addColorStop(0, "rgba(16, 185, 129, 0.95)");
         grad.addColorStop(1, "rgba(5, 150, 105, 0.3)");
@@ -428,36 +493,35 @@ export default function GameCanvas() {
         ctx.fillRect(left, top + 2, 20, door.height - 2);
         ctx.fillRect(left + door.width - 20, top + 2, 20, door.height - 2);
       } else {
-        // Closed heavy split blast doors
         ctx.fillStyle = "#334155";
         ctx.fillRect(left, top + 2, door.width / 2 - 2, door.height - 2);
         ctx.fillRect(left + door.width / 2 + 2, top + 2, door.width / 2 - 2, door.height - 2);
 
-        // Lock seam glow
         ctx.fillStyle = `rgba(244, 63, 94, ${0.45 + pulse * 0.5})`;
         ctx.fillRect(door.x - 2, top + 4, 4, door.height - 6);
       }
 
-      // Status LED bar
       ctx.fillStyle = unlocked ? "#34d399" : "#fb7185";
       ctx.fillRect(door.x - 24, top - 3, 48, 3);
 
-      // Label
       ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       ctx.fillStyle = unlocked ? "#6ee7b7" : "#fda4af";
       ctx.fillText(
-        unlocked ? "EXIT DOOR [OPEN]" : "EXIT DOOR [LOCKED]",
+        unlocked
+          ? `${door.name.toUpperCase()} [OPEN]`
+          : `${door.name.toUpperCase()} [LOCKED]`,
         door.x,
         top + door.height + 6
       );
     };
 
-    const drawTerminal = (
+    const drawClueObject = (
       ctx: CanvasRenderingContext2D,
       obj: GameState["objects"][number],
       isNearest: boolean,
+      accent: (typeof ACCENT_PALETTE)[ThemeAccent],
       now: number
     ) => {
       const left = obj.x - obj.width / 2;
@@ -465,7 +529,7 @@ export default function GameCanvas() {
 
       if (isNearest) {
         ctx.save();
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+        ctx.strokeStyle = accent.primary;
         ctx.lineWidth = 2;
         ctx.setLineDash([5, 4]);
         ctx.beginPath();
@@ -474,43 +538,41 @@ export default function GameCanvas() {
         ctx.restore();
       }
 
-      // Desk base
       drawRoundedRect(ctx, left, top, obj.width, obj.height, 8);
       ctx.fillStyle = "#1e293b";
       ctx.fill();
       ctx.lineWidth = isNearest ? 2.5 : 1.5;
-      ctx.strokeStyle = isNearest ? "#38bdf8" : "#0ea5e9";
+      ctx.strokeStyle = isNearest ? accent.primary : accent.border;
       ctx.stroke();
 
-      // Screen inset
       drawRoundedRect(ctx, left + 8, top + 8, obj.width - 16, obj.height - 22, 4);
-      ctx.fillStyle = "#082f49";
+      ctx.fillStyle = "#0f172a";
       ctx.fill();
 
-      // Animated data lines
       const flicker = 0.5 + 0.5 * Math.sin(now / 260);
-      ctx.fillStyle = `rgba(56, 189, 248, ${0.55 + flicker * 0.4})`;
+      ctx.fillStyle = accent.primary;
+      ctx.globalAlpha = 0.55 + flicker * 0.4;
       ctx.fillRect(left + 13, top + 13, 32, 3);
-      ctx.fillStyle = "rgba(34, 211, 238, 0.5)";
+      ctx.globalAlpha = 0.5;
       ctx.fillRect(left + 13, top + 20, 44, 2.5);
       ctx.fillRect(left + 13, top + 26, 24, 2.5);
+      ctx.globalAlpha = 1;
 
-      // Keyboard strip
       ctx.fillStyle = "#475569";
       ctx.fillRect(left + 14, top + obj.height - 10, obj.width - 28, 4);
 
       ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      ctx.fillStyle = "#bae6fd";
+      ctx.fillStyle = accent.textLight;
       ctx.fillText(obj.name, obj.x, top + obj.height + 8);
     };
 
-    const drawSafe = (
+    const drawSafeObject = (
       ctx: CanvasRenderingContext2D,
       obj: GameState["objects"][number],
       isNearest: boolean,
-      hasKeycard: boolean
+      unlocked: boolean
     ) => {
       const left = obj.x - obj.width / 2;
       const top = obj.y - obj.height / 2;
@@ -526,15 +588,13 @@ export default function GameCanvas() {
         ctx.restore();
       }
 
-      // Vault housing
       drawRoundedRect(ctx, left, top, obj.width, obj.height, 8);
       ctx.fillStyle = "#27272a";
       ctx.fill();
       ctx.lineWidth = isNearest ? 2.5 : 2;
-      ctx.strokeStyle = hasKeycard ? "#34d399" : isNearest ? "#fbbf24" : "#71717a";
+      ctx.strokeStyle = unlocked ? "#34d399" : isNearest ? "#fbbf24" : "#71717a";
       ctx.stroke();
 
-      // Inner door bevel
       drawRoundedRect(ctx, left + 7, top + 7, obj.width - 14, obj.height - 14, 4);
       ctx.fillStyle = "#18181b";
       ctx.fill();
@@ -542,31 +602,30 @@ export default function GameCanvas() {
       ctx.strokeStyle = "#52525b";
       ctx.stroke();
 
-      // Keypad dial
       ctx.beginPath();
       ctx.arc(obj.x - 4, obj.y, 12, 0, Math.PI * 2);
       ctx.fillStyle = "#3f3f46";
       ctx.fill();
       ctx.lineWidth = 2;
-      ctx.strokeStyle = hasKeycard ? "#34d399" : "#fbbf24";
+      ctx.strokeStyle = unlocked ? "#34d399" : "#fbbf24";
       ctx.stroke();
 
-      // Handle bar
       ctx.fillStyle = "#a1a1aa";
       ctx.fillRect(obj.x + 12, obj.y - 8, 4, 16);
 
       ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      ctx.fillStyle = hasKeycard ? "#6ee7b7" : "#fde68a";
-      ctx.fillText(hasKeycard ? "Locked Safe (Open)" : obj.name, obj.x, top + obj.height + 8);
+      ctx.fillStyle = unlocked ? "#6ee7b7" : "#fde68a";
+      ctx.fillText(obj.name, obj.x, top + obj.height + 8);
     };
 
-    const drawVance = (
+    const drawNpc = (
       ctx: CanvasRenderingContext2D,
       obj: GameState["objects"][number],
       mood: string,
       isNearest: boolean,
+      accent: (typeof ACCENT_PALETTE)[ThemeAccent],
       now: number
     ) => {
       const moodColor = getMoodColor(mood);
@@ -583,7 +642,6 @@ export default function GameCanvas() {
         ctx.restore();
       }
 
-      // Mood aura
       ctx.beginPath();
       ctx.arc(obj.x, obj.y, 31, 0, Math.PI * 2);
       ctx.fillStyle = `${moodColor}22`;
@@ -592,7 +650,6 @@ export default function GameCanvas() {
       ctx.strokeStyle = moodColor;
       ctx.stroke();
 
-      // Lab coat shoulders
       drawRoundedRect(ctx, obj.x - 16, obj.y - 8 + bob, 32, 24, 10);
       ctx.fillStyle = "#e2e8f0";
       ctx.fill();
@@ -600,7 +657,6 @@ export default function GameCanvas() {
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Head
       ctx.beginPath();
       ctx.arc(obj.x, obj.y - 10 + bob, 11, 0, Math.PI * 2);
       ctx.fillStyle = "#fde68a";
@@ -608,12 +664,10 @@ export default function GameCanvas() {
       ctx.strokeStyle = "#334155";
       ctx.stroke();
 
-      // Glasses band
       ctx.fillStyle = "#0f172a";
       ctx.fillRect(obj.x - 7, obj.y - 12 + bob, 14, 3);
 
-      // Clipboard accent
-      ctx.fillStyle = "#38bdf8";
+      ctx.fillStyle = accent.primary;
       ctx.fillRect(obj.x + 12, obj.y + 1 + bob, 8, 11);
 
       ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -622,7 +676,6 @@ export default function GameCanvas() {
       ctx.fillStyle = "#f1f5f9";
       ctx.fillText(obj.name, obj.x, obj.y + 38);
 
-      // Mood badge
       ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = moodColor;
       ctx.fillText(`mood: ${mood}`, obj.x, obj.y + 52);
@@ -631,6 +684,7 @@ export default function GameCanvas() {
     const drawInteractPrompt = (
       ctx: CanvasRenderingContext2D,
       target: InteractableTarget,
+      accent: (typeof ACCENT_PALETTE)[ThemeAccent],
       now: number
     ) => {
       const text = "Interact [E]";
@@ -644,13 +698,13 @@ export default function GameCanvas() {
       const pillY = anchorY - pillH / 2 + floatY;
 
       drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 11);
-      ctx.fillStyle = "rgba(8, 47, 73, 0.94)";
+      ctx.fillStyle = "rgba(15, 23, 42, 0.94)";
       ctx.fill();
       ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "#38bdf8";
+      ctx.strokeStyle = accent.primary;
       ctx.stroke();
 
-      ctx.fillStyle = "#e0f2fe";
+      ctx.fillStyle = "#f8fafc";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(text, target.x, pillY + pillH / 2 + 0.5);
@@ -664,6 +718,7 @@ export default function GameCanvas() {
       const myId = selfIdRef.current;
       const me = myId ? playersRef.current.get(myId) : undefined;
       const currentState = gameStateRef.current;
+      const accent = ACCENT_PALETTE[currentState?.themeAccent ?? "cyan"];
 
       if (me && !isTypingInField()) {
         const keys = pressedKeysRef.current;
@@ -698,7 +753,10 @@ export default function GameCanvas() {
       }
 
       const nextNearest = findNearestTarget(me, bounds, currentState);
-      if (nextNearest?.id !== nearestTargetRef.current?.id) {
+      if (
+        nextNearest?.id !== nearestTargetRef.current?.id ||
+        nextNearest?.name !== nearestTargetRef.current?.name
+      ) {
         nearestTargetRef.current = nextNearest;
         setNearestTarget(nextNearest);
       }
@@ -715,31 +773,35 @@ export default function GameCanvas() {
         }
 
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.fillStyle = "#0b1120";
+        ctx.fillStyle = accent.bg;
         ctx.fillRect(0, 0, bounds.width, bounds.height);
 
         drawGrid(ctx, bounds.width, bounds.height);
-        drawLabWalls(ctx, bounds.width, bounds.height);
+        drawRoomWalls(
+          ctx,
+          bounds.width,
+          bounds.height,
+          accent,
+          currentState?.roomLabel ?? "MYSTERY CHAMBER"
+        );
 
         if (currentState) {
-          const hasKeycard = currentState.inventory.some((item) =>
-            item.toLowerCase().includes("keycard")
-          );
           drawExitDoor(
             ctx,
             currentState,
             nextNearest?.id === currentState.exitDoor.id,
+            accent,
             now
           );
 
           for (const obj of currentState.objects) {
             const isNear = nextNearest?.id === obj.id;
             if (obj.role === "terminal") {
-              drawTerminal(ctx, obj, isNear, now);
+              drawClueObject(ctx, obj, isNear, accent, now);
             } else if (obj.role === "safe") {
-              drawSafe(ctx, obj, isNear, hasKeycard);
+              drawSafeObject(ctx, obj, isNear, currentState.doorUnlocked);
             } else {
-              drawVance(ctx, obj, currentState.npcMood, isNear, now);
+              drawNpc(ctx, obj, currentState.npcMood, isNear, accent, now);
             }
           }
         }
@@ -765,12 +827,12 @@ export default function GameCanvas() {
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
           ctx.fillStyle = isActing ? "#fde68a" : isSelf ? "#f8fafc" : "#cbd5e1";
-          const label = isActing ? "..." : isSelf ? "YOU" : shortId(player.id);
+          const label = isActing ? "AI..." : isSelf ? "YOU" : shortId(player.id);
           ctx.fillText(label, x + bounds.size / 2, Math.max(12, y - 5));
         }
 
-        if (nextNearest) {
-          drawInteractPrompt(ctx, nextNearest, now);
+        if (nextNearest && !processingRef.current.active) {
+          drawInteractPrompt(ctx, nextNearest, accent, now);
         }
       }
 
@@ -797,8 +859,9 @@ export default function GameCanvas() {
       return {
         name: gameState.exitDoor.name,
         description: gameState.doorUnlocked
-          ? "Containment seal disengaged. The path out is open!"
-          : "Sealed blast door. Requires the Master Exit Keycard.",
+          ? "The exit is open! You escaped!"
+          : gameState.exitDoor.description,
+        suggestedPrompts: EXIT_QUICK_PROMPTS,
       };
     }
     return gameState.objects.find((o) => o.name === activeTargetName) ?? null;
@@ -826,15 +889,15 @@ export default function GameCanvas() {
     sendAction(messageInput);
   };
 
-  const handleReset = () => {
-    if (processing.active) return;
-    socketRef.current?.emit("game:reset");
-    setSelectedTargetName(null);
+  const handleNewMystery = () => {
+    if (processing.active || !socketRef.current) return;
     setActionError(null);
-    setMessageInput("");
+    socketRef.current.emit("resetGame");
   };
 
   const selfPlayer = selfId ? playerList.find((p) => p.id === selfId) : undefined;
+  const accent = ACCENT_PALETTE[gameState?.themeAccent ?? "cyan"];
+
   const statusStyles: Record<ConnectionStatus, string> = {
     connected: "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30",
     connecting: "bg-amber-500/15 text-amber-300 ring-amber-500/30",
@@ -865,27 +928,76 @@ export default function GameCanvas() {
 
   return (
     <div className="w-full space-y-4">
+      {/* Dynamic Scenario Title Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider ring-1 ring-inset ${accent.badgeClass}`}
+            >
+              {gameState?.roomLabel ?? "LOADING..."}
+            </span>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+              {gameState?.title ?? "AI Mystery Escape Room"}
+            </h1>
+          </div>
+          <p className="text-sm text-slate-400">
+            Move with{" "}
+            <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
+              W
+            </kbd>{" "}
+            <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
+              A
+            </kbd>{" "}
+            <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
+              S
+            </kbd>{" "}
+            <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
+              D
+            </kbd>
+            , approach an object, and press{" "}
+            <kbd className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-200">
+              E
+            </kbd>{" "}
+            to investigate. Open a second tab to solve together.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleNewMystery}
+          disabled={processing.active || status !== "connected"}
+          className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800/90 px-4 py-2 text-sm font-medium text-slate-100 shadow-sm transition hover:border-slate-500 hover:bg-slate-700/90 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <span>{processing.active && processing.kind === "scenario" ? "Generating…" : "New Mystery"}</span>
+        </button>
+      </div>
+
+      {/* Victory Banner */}
       {gameState?.doorUnlocked && (
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/50 bg-gradient-to-r from-emerald-950/90 via-emerald-900/70 to-teal-950/90 px-5 py-4 shadow-lg shadow-emerald-950/50">
           <div className="space-y-1">
             <p className="font-mono text-xs font-semibold tracking-widest text-emerald-300 uppercase">
-              Lockdown Lifted
+              Escape Complete
             </p>
             <h2 className="text-xl font-bold text-white">
-              Victory — Exit Door Unlocked!
+              Victory — {gameState.exitDoor.name} Unlocked!
             </h2>
             <p className="text-sm text-emerald-100/80">
-              Your team cracked Sector 7 with {gameState.inventory.length} item
-              {gameState.inventory.length === 1 ? "" : "s"} recovered.
+              Your team solved <strong>{gameState.title}</strong> with{" "}
+              {gameState.inventory.length} item{gameState.inventory.length === 1 ? "" : "s"}{" "}
+              recovered.
             </p>
           </div>
           <button
             type="button"
-            onClick={handleReset}
+            onClick={handleNewMystery}
             disabled={processing.active}
             className="rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-4 py-2 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/35 disabled:opacity-50"
           >
-            Play Again
+            {processing.active && processing.kind === "scenario"
+              ? "Generating…"
+              : "New Mystery"}
           </button>
         </div>
       )}
@@ -894,7 +1006,7 @@ export default function GameCanvas() {
         {/* Left: Status + 2D Canvas + Interaction Bar */}
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span
                 className={`inline-flex items-center gap-2 rounded-full px-2.5 py-1 font-medium ring-1 ring-inset ${statusStyles[status]}`}
               >
@@ -909,7 +1021,8 @@ export default function GameCanvas() {
                 className="inline-flex items-center gap-1.5 rounded-full bg-slate-800/80 px-2.5 py-1 font-mono text-[11px] ring-1 ring-inset ring-slate-700"
                 style={{ color: moodColor }}
               >
-                Dr. Vance: <strong>{gameState?.npcMood ?? "guarded"}</strong>
+                {gameState?.npcName ?? "Suspect"}:{" "}
+                <strong>{gameState?.npcMood ?? "guarded"}</strong>
               </span>
               <span
                 className={`inline-flex items-center rounded-full px-2.5 py-1 font-mono text-[11px] font-semibold ring-1 ring-inset ${
@@ -918,8 +1031,17 @@ export default function GameCanvas() {
                     : "bg-rose-500/15 text-rose-300 ring-rose-500/30"
                 }`}
               >
-                {gameState?.doorUnlocked ? "DOOR: UNLOCKED" : "DOOR: LOCKED"}
+                {gameState?.doorUnlocked ? "EXIT: OPEN" : "EXIT: LOCKED"}
               </span>
+
+              {processing.active && (
+                <span className="inline-flex items-center gap-2 rounded-full bg-sky-500/15 px-2.5 py-1 font-mono text-[11px] font-medium text-sky-200 ring-1 ring-inset ring-sky-400/40">
+                  <span className="inline-block h-2 w-2 animate-ping rounded-full bg-sky-400" />
+                  {processing.kind === "scenario"
+                    ? "Generating New Mystery…"
+                    : "AI Thinking…"}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-3 font-mono text-slate-300">
@@ -935,23 +1057,26 @@ export default function GameCanvas() {
               ) : (
                 <span className="text-slate-500">Connecting…</span>
               )}
-              <button
-                type="button"
-                onClick={handleReset}
-                disabled={processing.active}
-                className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-sans font-medium text-slate-300 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
-              >
-                Reset
-              </button>
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/40">
+          <div className="relative overflow-hidden rounded-xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/40">
             <canvas
               ref={canvasRef}
               className="block aspect-[800/520] w-full"
-              aria-label="Sector 7 multiplayer escape room canvas"
+              aria-label="Procedural multiplayer escape room canvas"
             />
+            {processing.active && processing.kind === "scenario" && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/75 backdrop-blur-xs">
+                <div className="h-7 w-7 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
+                <p className="font-mono text-sm font-semibold text-sky-200">
+                  Crafting a brand-new mystery…
+                </p>
+                <p className="text-xs text-slate-400">
+                  Triggered by {processing.playerLabel}
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Interaction Composer */}
@@ -1002,7 +1127,7 @@ export default function GameCanvas() {
                 <p className="text-xs text-slate-400">{activeTargetDetails.description}</p>
 
                 <div className="flex flex-wrap gap-1.5">
-                  {(QUICK_PROMPTS[activeTargetDetails.name] ?? []).map((prompt) => (
+                  {activeTargetDetails.suggestedPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
@@ -1024,8 +1149,8 @@ export default function GameCanvas() {
                     disabled={processing.active}
                     maxLength={400}
                     placeholder={
-                      activeTargetDetails.name === "Suspect Dr. Vance"
-                        ? "Ask Dr. Vance a question or confront her with a clue..."
+                      activeTargetDetails.name === gameState?.npcName
+                        ? `Ask ${activeTargetDetails.name} a question or confront them...`
                         : `Describe what you do with ${activeTargetDetails.name}...`
                     }
                     className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none focus:ring-1 focus:ring-sky-400 disabled:opacity-50"
@@ -1035,7 +1160,7 @@ export default function GameCanvas() {
                     disabled={processing.active || messageInput.trim().length === 0}
                     className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    {processing.active ? "Thinking…" : "Send"}
+                    {processing.active ? "AI Thinking…" : "Send"}
                   </button>
                 </form>
               </div>
@@ -1117,12 +1242,12 @@ export default function GameCanvas() {
               </div>
             ) : (
               <p className="text-xs text-slate-500">
-                Empty — inspect the lab to uncover clues and items.
+                Empty — inspect the room to uncover clues and items.
               </p>
             )}
           </div>
 
-          <div className="flex min-h-[320px] flex-1 flex-col rounded-xl border border-slate-800 bg-slate-900/80 overflow-hidden">
+          <div className="flex min-h-[320px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80">
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-cyan-300">
                 AI Game Master Log
@@ -1134,14 +1259,14 @@ export default function GameCanvas() {
               {(gameState?.narrationLog ?? []).map((entry) => (
                 <article
                   key={entry.id}
-                  className={`rounded-lg border p-3 space-y-1.5 ${
+                  className={`space-y-1.5 rounded-lg border p-3 ${
                     entry.targetName
                       ? "border-slate-800 bg-slate-950/70"
                       : "border-cyan-500/30 bg-cyan-950/30"
                   }`}
                 >
                   {entry.targetName ? (
-                    <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-mono">
+                    <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px]">
                       <span className="text-sky-300">
                         {entry.playerLabel} → {entry.targetName}
                       </span>
@@ -1151,7 +1276,7 @@ export default function GameCanvas() {
                     </div>
                   ) : (
                     <div className="font-mono text-[11px] font-semibold text-cyan-300">
-                      MISSION BRIEFING
+                      {gameState?.title ? gameState.title.toUpperCase() : "MISSION BRIEFING"}
                     </div>
                   )}
 
@@ -1172,9 +1297,19 @@ export default function GameCanvas() {
               ))}
 
               {processing.active && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-950/30 px-3 py-2.5 text-xs text-sky-200 animate-pulse">
-                  Game Master is resolving {processing.playerLabel} →{" "}
-                  <strong>{processing.targetName}</strong>…
+                <div className="flex items-center gap-2.5 rounded-lg border border-sky-500/30 bg-sky-950/30 px-3 py-2.5 text-xs text-sky-200">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-sky-400" />
+                  {processing.kind === "scenario" ? (
+                    <span>
+                      <strong>AI Thinking…</strong> Crafting a brand-new mystery for your team
+                      (triggered by {processing.playerLabel}).
+                    </span>
+                  ) : (
+                    <span>
+                      <strong>AI Thinking…</strong> Resolving {processing.playerLabel} →{" "}
+                      <strong>{processing.targetName}</strong>.
+                    </span>
+                  )}
                 </div>
               )}
               <div ref={logEndRef} />

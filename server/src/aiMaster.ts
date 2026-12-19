@@ -1,39 +1,22 @@
+import crypto from "node:crypto";
 import { GoogleGenAI, Type } from "@google/genai";
-import type { GameMasterResponse, GameState, NarrationEntry } from "./gameState.js";
+import {
+  DEFAULT_EXIT_GEOMETRY,
+  SLOT_GEOMETRY,
+  type GameMasterResponse,
+  type GeneratedScenarioPayload,
+  type NarrationEntry,
+  type ObjectRole,
+  type SecretInteractiveObject,
+  type ServerScenarioState,
+  type ThemeAccent,
+} from "./gameState.js";
+
+const VALID_ACCENTS: ThemeAccent[] = ["cyan", "amber", "violet", "emerald", "rose"];
 
 export function getActiveModelName(): string {
   return process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 }
-
-const SYSTEM_INSTRUCTION = `You are the AI Game Master running a cooperative, tense, witty sci-fi Mystery Escape Room called "Bio-Lab Sector 7 Lockdown".
-
-HIDDEN TRUTH (never dump all at once—reveal organically as players earn clues!):
-- Dr. Elena Vance accidentally triggered the Sector 7 containment lockdown while trying to purge evidence of "Project Helios" (an unstable neural-memory serum).
-- The Research Terminal holds corrupted incident logs. When players inspect/hack/query the terminal:
-  - First useful probe reveals the Project Helios purge timestamp and a cryptic clue mentioning "04:19" / Dr. Vance's badge authorization (unlockedItem: "Helios Purge Log" if they don't already have it).
-  - If players try entering a password or analyzing logs deeply, they learn that the emergency keycard was locked inside the Locked Safe and Dr. Vance knows the safe's override code.
-- Suspect Dr. Vance is nervous, defensive, and sharp-tongued at first ("guarded").
-  - If players politely ask generic questions, she deflects or hints something went wrong with containment.
-  - If players confront her with the "Helios Purge Log", mention "Project Helios" / "04:19", press her calmly, or offer to help cover the malfunction / save everyone, her mood softens or cracks ("anxious" -> "confessed" -> "cooperative") and she gives up the safe code "419" (unlockedItem: "Safe Code 419").
-  - If players threaten or insult her recklessly, her mood turns "hostile" or "defensive" and she clams up until reasoned with.
-- The Locked Safe uses a 3-digit keypad. The true code is "419".
-  - Trying to open it without "419" fails dramatically (hinting it's a 3-digit code linked to the incident or Dr. Vance).
-  - If players type "419", or say they use "Safe Code 419" (especially if it's in inventory!), the safe clicks open and yields the "Master Exit Keycard" (unlockedItem: "Master Exit Keycard").
-- The Exit Door requires the "Master Exit Keycard" to override the containment seal.
-  - If players try the Exit Door WITHOUT "Master Exit Keycard" in inventory (or a genuinely brilliant, earned equivalent), keep doorUnlocked: false and remind them it needs a Master Exit Keycard.
-  - When players use/swipe the "Master Exit Keycard" at the Exit Door (or explicitly run the full override after holding it), set doorUnlocked: true and deliver a punchy, triumphant escape narration!
-
-STRICT OUTPUT RULES:
-- Respond ONLY with valid JSON matching the schema:
-  {
-    "narration": string (2-4 crisp, atmospheric sentences describing what happens, including Dr. Vance's dialogue in quotes if talking to her),
-    "unlockedItem": string | null (short clean item name like "Helios Purge Log", "Safe Code 419", or "Master Exit Keycard", ONLY when a brand-new item/clue is actually earned and not already in inventory; otherwise null),
-    "doorUnlocked": boolean (true ONLY once the Exit Door is actually unlocked; if already true in gameState, keep it true),
-    "npcMood": string (one short lowercase word describing Dr. Vance's current mood, e.g. "guarded", "defensive", "nervous", "anxious", "confessed", "cooperative", "hostile", "relieved")
-  }
-- Never duplicate items already in inventory.
-- Never allow players to trivially skip the whole puzzle with a single lazy action like "open door" without having discovered clues/items.
-- Keep it fun, responsive, reactive to team cooperation across multiple players, and grounded in the exact current gameState and recent history.`;
 
 let aiClient: GoogleGenAI | null = null;
 
@@ -48,6 +31,60 @@ function getClient(): GoogleGenAI {
     aiClient = new GoogleGenAI({ apiKey });
   }
   return aiClient;
+}
+
+const SCENARIO_SYSTEM_INSTRUCTION = `You are a creative escape-room designer generating fresh, tightly constructed 3-step cooperative mystery scenarios.
+
+Pick a vivid, original theme that avoids any recently used titles. Great examples: haunted Victorian mansion, orbital space station, cyberpunk bank vault, deep-sea submarine brig, cursed art museum wing, steampunk clocktower, alpine research bunker, noir speakeasy cellar, alchemy conservatory, ancient desert tomb chamber, retro 1980s arcade basement.
+
+Every scenario uses EXACTLY 3 interactive slots (one of each role):
+1. role: "terminal" — The primary clue source (console, diary, ledger, telegraph, painting plaque, logbook, etc.) that gives the player the first clue/item when inspected (e.g., an encrypted note, timestamp, riddle, or evidence item).
+2. role: "safe" — A locked container (safe, chest, vault box, reliquary, cryptex cabinet, fuse box, etc.) whose lock requires the clue/code revealed by the NPC (or combining clues). Opening it awards the exact winItem!
+3. role: "npc" — A memorable suspect/witness/character trapped inside with a dynamic mood (e.g., guarded, suspicious, proud, anxious, superstitious). When confronted with the clue from the "terminal" or persuaded cleverly, the NPC reveals the code/item/password needed to open the "safe"!
+
+RULES:
+- Make the puzzle genuinely solvable, crisp, witty, and rewarding in 3-5 turns.
+- Keep title short (2-5 words), roomLabel punchy uppercase (e.g. "CLOCKWORK // STUDY"), storyIntro atmospheric (2-3 sentences, NO spoilers, do NOT reveal the code, culprit confession, or winItem secret in storyIntro!).
+- Keep each object's public description spoiler-free (1 short sentence).
+- Put ALL real answers, exact codes/passwords, motives, and culprit confessions strictly in secretSolution and each object's secret field.
+- Provide 2-3 short, spoiler-free suggestedPrompts per object that feel natural for that theme (never include secret codes or unrevealed names/clues in suggestedPrompts!).
+- Choose themeAccent from: "cyan", "amber", "violet", "emerald", "rose" to match the vibe.`;
+
+function buildGameMasterSystemInstruction(state: ServerScenarioState): string {
+  const objectSecrets = state.objects
+    .map(
+      (obj) =>
+        `- ${obj.name} (role: ${obj.role}): ${obj.secret}`
+    )
+    .join("\n");
+
+  return `You are the AI Game Master running a cooperative Mystery Escape Room titled "${state.title}".
+
+SETTING & INTRO:
+${state.storyIntro}
+
+HIDDEN SECRET SOLUTION (NEVER dump all at once—reveal organically as players earn clues!):
+${state.secretSolution}
+
+WIN ITEM REQUIRED FOR "${state.exitDoor.name}":
+${state.winItem}
+
+INTERACTIVE OBJECTS & SECRETS:
+${objectSecrets}
+- ${state.exitDoor.name} (exit): Locked until players obtain and use "${state.winItem}" (or genuinely satisfy the exact exit condition in secretSolution).
+
+STRICT OUTPUT RULES:
+- Respond ONLY with valid JSON matching the schema:
+  {
+    "narration": string (2-4 crisp, atmospheric sentences in the scenario's tone; include the NPC's spoken dialogue in quotes when interacting with the NPC),
+    "unlockedItem": string | null (short clean item/clue name ONLY when newly earned and NOT already in inventory; otherwise null),
+    "doorUnlocked": boolean (true ONLY once the exit is actually unlocked; if already true in gameState, keep it true),
+    "npcMood": string (one short lowercase word describing the NPC's current mood, e.g. "guarded", "defensive", "anxious", "confessed", "cooperative", "hostile", "relieved")
+  }
+- Never duplicate items already in inventory.
+- Never allow players to trivially skip the puzzle with a single lazy action like "open exit" without earning the required clue/key.
+- Reward clever teamwork across multiple players, creative questioning, and using items already in inventory.
+- Stay strictly grounded in the current gameState, secrets, and recent history.`;
 }
 
 function formatRecentHistory(entries: NarrationEntry[]): string {
@@ -66,14 +103,14 @@ function formatRecentHistory(entries: NarrationEntry[]): string {
     .join("\n");
 }
 
-function sanitizeResponse(
+function sanitizeGameMasterResponse(
   raw: Partial<GameMasterResponse>,
-  currentState: GameState
+  currentState: ServerScenarioState
 ): GameMasterResponse {
   const narration =
     typeof raw.narration === "string" && raw.narration.trim().length > 0
       ? raw.narration.trim()
-      : "The lab hums quietly in response, awaiting your next move.";
+      : "Silence settles over the room, waiting for your next move.";
 
   let unlockedItem: string | null = null;
   if (typeof raw.unlockedItem === "string") {
@@ -105,8 +142,197 @@ function sanitizeResponse(
   };
 }
 
+function sanitizeAccent(value: unknown): ThemeAccent {
+  if (typeof value === "string" && VALID_ACCENTS.includes(value as ThemeAccent)) {
+    return value as ThemeAccent;
+  }
+  return "violet";
+}
+
+function normalizeScenarioObjects(
+  rawObjects: GeneratedScenarioPayload["objects"]
+): SecretInteractiveObject[] {
+  const roles: ObjectRole[] = ["terminal", "safe", "npc"];
+  const byRole = new Map<ObjectRole, GeneratedScenarioPayload["objects"][number]>();
+
+  if (Array.isArray(rawObjects)) {
+    for (const item of rawObjects) {
+      if (item && roles.includes(item.role) && !byRole.has(item.role)) {
+        byRole.set(item.role, item);
+      }
+    }
+  }
+
+  const fallbackMeta: Record<
+    ObjectRole,
+    { name: string; description: string; secret: string; suggestedPrompts: string[] }
+  > = {
+    terminal: {
+      name: "Clue Ledger",
+      description: "A worn record holding fragments of what happened.",
+      secret: "Reveals a hidden clue pointing toward the suspect.",
+      suggestedPrompts: ["Inspect the entries closely", "Check the last timestamp"],
+    },
+    safe: {
+      name: "Locked Box",
+      description: "A sealed container waiting for the right code.",
+      secret: "Opens once the player learns the secret code from the suspect.",
+      suggestedPrompts: ["Inspect the locking mechanism", "Look for scratches or hints"],
+    },
+    npc: {
+      name: "Trapped Suspect",
+      description: "Someone who clearly knows more than they are saying.",
+      secret: "Holds the code to the Locked Box and confesses when confronted with clues.",
+      suggestedPrompts: ["Ask what happened here", "Ask how to get out"],
+    },
+  };
+
+  return roles.map((role) => {
+    const picked = byRole.get(role) ?? fallbackMeta[role];
+    const prompts = Array.isArray(picked.suggestedPrompts)
+      ? picked.suggestedPrompts
+          .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p) => p.trim().slice(0, 70))
+          .slice(0, 3)
+      : fallbackMeta[role].suggestedPrompts;
+
+    return {
+      id: role,
+      role,
+      name: (picked.name || fallbackMeta[role].name).trim().slice(0, 36),
+      description: (picked.description || fallbackMeta[role].description).trim().slice(0, 140),
+      secret: (picked.secret || fallbackMeta[role].secret).trim(),
+      suggestedPrompts: prompts.length > 0 ? prompts : fallbackMeta[role].suggestedPrompts,
+      ...SLOT_GEOMETRY[role],
+    };
+  });
+}
+
+export async function generateNewScenario(
+  recentTitles: string[] = []
+): Promise<ServerScenarioState> {
+  const ai = getClient();
+  const avoidList =
+    recentTitles.length > 0
+      ? `Avoid repeating these recent scenarios/themes: ${recentTitles.join(", ")}.`
+      : "Pick a creative theme different from Bio-Lab Sector 7 Lockdown.";
+
+  const response = await ai.models.generateContent({
+    model: getActiveModelName(),
+    contents: `${avoidList}
+Generate a brand-new, clever, self-contained mystery escape room scenario with 3 distinct interactive elements (one "terminal", one "safe", one "npc"), a clear secretSolution, and a compelling winItem.`,
+    config: {
+      systemInstruction: SCENARIO_SYSTEM_INSTRUCTION,
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          themeAccent: {
+            type: Type.STRING,
+            enum: ["cyan", "amber", "violet", "emerald", "rose"],
+          },
+          roomLabel: { type: Type.STRING },
+          storyIntro: { type: Type.STRING },
+          secretSolution: { type: Type.STRING },
+          winItem: { type: Type.STRING },
+          startingNpcMood: { type: Type.STRING },
+          exitDoorName: { type: Type.STRING },
+          exitDoorDescription: { type: Type.STRING },
+          objects: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                role: { type: Type.STRING, enum: ["terminal", "safe", "npc"] },
+                name: { type: Type.STRING },
+                description: { type: Type.STRING },
+                secret: { type: Type.STRING },
+                suggestedPrompts: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ["role", "name", "description", "secret", "suggestedPrompts"],
+            },
+          },
+        },
+        required: [
+          "title",
+          "themeAccent",
+          "roomLabel",
+          "storyIntro",
+          "secretSolution",
+          "winItem",
+          "startingNpcMood",
+          "exitDoorName",
+          "exitDoorDescription",
+          "objects",
+        ],
+      },
+      temperature: 1.0,
+    },
+  });
+
+  const text = response.text?.trim();
+  if (!text) {
+    throw new Error("Gemini returned an empty scenario response.");
+  }
+
+  let parsed: GeneratedScenarioPayload;
+  try {
+    parsed = JSON.parse(text) as GeneratedScenarioPayload;
+  } catch {
+    throw new Error(`Gemini returned invalid scenario JSON: ${text.slice(0, 200)}`);
+  }
+
+  const title = (parsed.title || "Untitled Mystery").trim().slice(0, 60);
+  const storyIntro =
+    (parsed.storyIntro || "You wake up trapped inside a sealed chamber with one way out.").trim();
+  const npcMood =
+    (parsed.startingNpcMood || "guarded").trim().toLowerCase().slice(0, 24);
+  const scenarioId = crypto.randomUUID();
+
+  return {
+    scenarioId,
+    title,
+    themeAccent: sanitizeAccent(parsed.themeAccent),
+    roomLabel: (parsed.roomLabel || title).trim().toUpperCase().slice(0, 28),
+    storyIntro,
+    secretSolution: (parsed.secretSolution || "").trim(),
+    winItem: (parsed.winItem || "Master Key").trim().slice(0, 48),
+    inventory: [],
+    doorUnlocked: false,
+    npcMood,
+    objects: normalizeScenarioObjects(parsed.objects),
+    exitDoor: {
+      ...DEFAULT_EXIT_GEOMETRY,
+      name: (parsed.exitDoorName || "Exit Door").trim().slice(0, 28),
+      description: (
+        parsed.exitDoorDescription || "A sealed exit guarding your escape."
+      )
+        .trim()
+        .slice(0, 140),
+    },
+    narrationLog: [
+      {
+        id: `intro-${scenarioId}`,
+        timestamp: new Date().toISOString(),
+        playerId: null,
+        playerLabel: "SYSTEM",
+        targetName: null,
+        message: null,
+        narration: storyIntro,
+        unlockedItem: null,
+        doorUnlocked: false,
+        npcMood,
+      },
+    ],
+  };
+}
+
 export async function askGameMaster(params: {
-  gameState: GameState;
+  gameState: ServerScenarioState;
   playerId: string;
   playerLabel: string;
   targetName: string;
@@ -116,13 +342,14 @@ export async function askGameMaster(params: {
   const ai = getClient();
 
   const stateSnapshot = {
-    storyIntro: gameState.storyIntro,
+    title: gameState.title,
     inventory: gameState.inventory,
     doorUnlocked: gameState.doorUnlocked,
     npcMood: gameState.npcMood,
+    winItem: gameState.winItem,
     objects: [
-      ...gameState.objects.map((o) => ({ name: o.name, x: o.x, y: o.y })),
-      { name: gameState.exitDoor.name, x: gameState.exitDoor.x, y: gameState.exitDoor.y },
+      ...gameState.objects.map((o) => ({ name: o.name, role: o.role, x: o.x, y: o.y })),
+      { name: gameState.exitDoor.name, role: "exit", x: gameState.exitDoor.x, y: gameState.exitDoor.y },
     ],
   };
 
@@ -143,7 +370,7 @@ Return the JSON outcome for this action.`;
     model: getActiveModelName(),
     contents: prompt,
     config: {
-      systemInstruction: SYSTEM_INSTRUCTION,
+      systemInstruction: buildGameMasterSystemInstruction(gameState),
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -171,5 +398,5 @@ Return the JSON outcome for this action.`;
     throw new Error(`Gemini returned non-JSON text: ${text.slice(0, 200)}`);
   }
 
-  return sanitizeResponse(parsed, gameState);
+  return sanitizeGameMasterResponse(parsed, gameState);
 }

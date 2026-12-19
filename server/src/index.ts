@@ -6,13 +6,18 @@ import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
 import { Server } from "socket.io";
-import { askGameMaster, getActiveModelName } from "./aiMaster.js";
+import {
+  askGameMaster,
+  generateNewScenario,
+  getActiveModelName,
+} from "./aiMaster.js";
 import {
   ARENA,
-  createInitialGameState,
-  type GameState,
+  createInitialScenario,
+  toPublicGameState,
   type NarrationEntry,
   type PlayerState,
+  type ServerScenarioState,
 } from "./gameState.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,8 +43,10 @@ const PLAYER_COLORS = [
 ];
 
 const MAX_LOG_ENTRIES = 50;
+const MAX_RECENT_TITLES = 6;
 const players = new Map<string, PlayerState>();
-let gameState: GameState = createInitialGameState();
+let scenarioState: ServerScenarioState = createInitialScenario();
+const recentTitles: string[] = [scenarioState.title];
 let colorIndex = 0;
 let aiInFlight = false;
 
@@ -73,17 +80,30 @@ function createSpawnPosition(): { x: number; y: number } {
   };
 }
 
+function repositionAllPlayers(): PlayerState[] {
+  const list = Array.from(players.values());
+  const spacing = 54;
+  const startX = ARENA.width / 2 - ((list.length - 1) * spacing) / 2 - ARENA.size / 2;
+
+  list.forEach((player, idx) => {
+    player.x = Math.round(clamp(startX + idx * spacing, 260, ARENA.width - 260));
+    player.y = Math.round(clamp(395 + (idx % 2 === 0 ? -12 : 12), 280, ARENA.height - ARENA.size - 28));
+  });
+
+  return list;
+}
+
 function isValidTargetName(targetName: string): boolean {
-  if (targetName === gameState.exitDoor.name) {
+  if (targetName === scenarioState.exitDoor.name) {
     return true;
   }
-  return gameState.objects.some((obj) => obj.name === targetName);
+  return scenarioState.objects.some((obj) => obj.name === targetName);
 }
 
 function appendLog(entry: NarrationEntry): void {
-  gameState.narrationLog.push(entry);
-  if (gameState.narrationLog.length > MAX_LOG_ENTRIES) {
-    gameState.narrationLog = gameState.narrationLog.slice(-MAX_LOG_ENTRIES);
+  scenarioState.narrationLog.push(entry);
+  if (scenarioState.narrationLog.length > MAX_LOG_ENTRIES) {
+    scenarioState.narrationLog = scenarioState.narrationLog.slice(-MAX_LOG_ENTRIES);
   }
 }
 
@@ -97,6 +117,7 @@ app.get("/", (_req, res) => {
     status: "ok",
     clientUrl: ALLOWED_ORIGINS[0] ?? "http://localhost:3000",
     endpoints: ["/health", "/state"],
+    title: scenarioState.title,
     players: players.size,
     model: getActiveModelName(),
   });
@@ -105,16 +126,18 @@ app.get("/", (_req, res) => {
 app.get("/health", (_req, res) => {
   res.json({
     status: "ok",
+    title: scenarioState.title,
     players: players.size,
     model: getActiveModelName(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    doorUnlocked: gameState.doorUnlocked,
-    inventoryCount: gameState.inventory.length,
+    doorUnlocked: scenarioState.doorUnlocked,
+    inventoryCount: scenarioState.inventory.length,
   });
 });
 
+// Public state endpoint — secrets are strictly stripped
 app.get("/state", (_req, res) => {
-  res.json(gameState);
+  res.json(toPublicGameState(scenarioState));
 });
 
 const httpServer = http.createServer(app);
@@ -142,7 +165,7 @@ io.on("connection", (socket) => {
     selfId: socket.id,
     players: Array.from(players.values()),
     bounds: ARENA,
-    gameState,
+    gameState: toPublicGameState(scenarioState),
     model: getActiveModelName(),
   });
 
@@ -215,7 +238,7 @@ io.on("connection", (socket) => {
 
     if (aiInFlight) {
       socket.emit("action:error", {
-        error: "The Game Master is already resolving another action. Wait a moment.",
+        error: "The AI Game Master is already thinking. Wait a moment.",
       });
       return;
     }
@@ -224,6 +247,7 @@ io.on("connection", (socket) => {
     aiInFlight = true;
     io.emit("action:processing", {
       active: true,
+      kind: "action",
       playerId: resolvedPlayerId,
       playerLabel,
       targetName: cleanTarget,
@@ -231,7 +255,7 @@ io.on("connection", (socket) => {
 
     try {
       const result = await askGameMaster({
-        gameState,
+        gameState: scenarioState,
         playerId: resolvedPlayerId,
         playerLabel,
         targetName: cleanTarget,
@@ -239,16 +263,16 @@ io.on("connection", (socket) => {
       });
 
       if (result.unlockedItem) {
-        const exists = gameState.inventory.some(
+        const exists = scenarioState.inventory.some(
           (item) => item.toLowerCase() === result.unlockedItem!.toLowerCase()
         );
         if (!exists) {
-          gameState.inventory.push(result.unlockedItem);
+          scenarioState.inventory.push(result.unlockedItem);
         }
       }
 
-      gameState.doorUnlocked = gameState.doorUnlocked || result.doorUnlocked;
-      gameState.npcMood = result.npcMood;
+      scenarioState.doorUnlocked = scenarioState.doorUnlocked || result.doorUnlocked;
+      scenarioState.npcMood = result.npcMood;
 
       appendLog({
         id: crypto.randomUUID(),
@@ -259,17 +283,18 @@ io.on("connection", (socket) => {
         message: cleanMessage,
         narration: result.narration,
         unlockedItem: result.unlockedItem,
-        doorUnlocked: gameState.doorUnlocked,
+        doorUnlocked: scenarioState.doorUnlocked,
         npcMood: result.npcMood,
       });
 
       console.log(
-        `[ai] ${playerLabel} -> ${cleanTarget}: "${cleanMessage}" | item=${result.unlockedItem ?? "none"} door=${gameState.doorUnlocked} mood=${result.npcMood}`
+        `[ai] ${playerLabel} -> ${cleanTarget}: "${cleanMessage}" | item=${result.unlockedItem ?? "none"} door=${scenarioState.doorUnlocked} mood=${result.npcMood}`
       );
 
-      io.emit("gameStateUpdate", gameState);
+      io.emit("gameStateUpdate", toPublicGameState(scenarioState));
     } catch (err) {
-      const errMessage = err instanceof Error ? err.message : "Failed to reach AI Game Master.";
+      const errMessage =
+        err instanceof Error ? err.message : "Failed to reach AI Game Master.";
       console.error("[ai error]", errMessage);
 
       appendLog({
@@ -281,16 +306,17 @@ io.on("connection", (socket) => {
         message: cleanMessage,
         narration: `Comms static interrupted the Game Master: ${errMessage}`,
         unlockedItem: null,
-        doorUnlocked: gameState.doorUnlocked,
-        npcMood: gameState.npcMood,
+        doorUnlocked: scenarioState.doorUnlocked,
+        npcMood: scenarioState.npcMood,
       });
 
-      io.emit("gameStateUpdate", gameState);
+      io.emit("gameStateUpdate", toPublicGameState(scenarioState));
       socket.emit("action:error", { error: errMessage });
     } finally {
       aiInFlight = false;
       io.emit("action:processing", {
         active: false,
+        kind: null,
         playerId: null,
         playerLabel: null,
         targetName: null,
@@ -298,13 +324,56 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("game:reset", () => {
+  socket.on("resetGame", async () => {
     if (aiInFlight) {
+      socket.emit("action:error", {
+        error: "Wait for the AI Game Master to finish before starting a new mystery.",
+      });
       return;
     }
-    gameState = createInitialGameState();
-    console.log(`[reset] triggered by ${socket.id}`);
-    io.emit("gameStateUpdate", gameState);
+
+    const playerLabel = `#${shortId(socket.id)}`;
+    aiInFlight = true;
+    io.emit("action:processing", {
+      active: true,
+      kind: "scenario",
+      playerId: socket.id,
+      playerLabel,
+      targetName: "New Mystery",
+    });
+
+    try {
+      const nextScenario = await generateNewScenario(recentTitles);
+      scenarioState = nextScenario;
+      recentTitles.push(nextScenario.title);
+      if (recentTitles.length > MAX_RECENT_TITLES) {
+        recentTitles.shift();
+      }
+
+      const resetPlayers = repositionAllPlayers();
+      console.log(
+        `[resetGame] by ${playerLabel} -> "${scenarioState.title}" (${scenarioState.themeAccent}) | objects=${scenarioState.objects.map((o) => o.name).join(", ")}`
+      );
+
+      io.emit("players:reset", resetPlayers);
+      io.emit("gameStateUpdate", toPublicGameState(scenarioState));
+    } catch (err) {
+      const errMessage =
+        err instanceof Error ? err.message : "Failed to generate a new mystery.";
+      console.error("[resetGame error]", errMessage);
+      socket.emit("action:error", {
+        error: `Could not generate a new mystery: ${errMessage}`,
+      });
+    } finally {
+      aiInFlight = false;
+      io.emit("action:processing", {
+        active: false,
+        kind: null,
+        playerId: null,
+        playerLabel: null,
+        targetName: null,
+      });
+    }
   });
 
   socket.on("disconnect", (reason) => {
@@ -317,7 +386,7 @@ io.on("connection", (socket) => {
 httpServer.listen(PORT, () => {
   console.log(`Socket.io server listening on http://localhost:${PORT}`);
   console.log(
-    `Gemini model: ${getActiveModelName()} | API key configured: ${Boolean(
+    `Scenario: "${scenarioState.title}" | Gemini model: ${getActiveModelName()} | API key configured: ${Boolean(
       process.env.GEMINI_API_KEY?.trim()
     )}`
   );
