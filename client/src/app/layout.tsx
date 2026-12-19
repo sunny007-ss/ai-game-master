@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "AI Game Master — Realtime 2D Canvas",
-  description: "Move a colored square with WASD and sync coordinates in real time via Socket.io.",
+  title: "AI Game Master — Sector 7 Escape Room",
+  description:
+    "Multiplayer AI-guided sci-fi mystery escape room powered by Next.js, Socket.io, and Gemini.",
 };
 
 export default function RootLayout({

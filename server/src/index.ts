@@ -1,20 +1,22 @@
+import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import cors from "cors";
+import dotenv from "dotenv";
 import express from "express";
 import { Server } from "socket.io";
+import { askGameMaster, getActiveModelName } from "./aiMaster.js";
+import {
+  ARENA,
+  createInitialGameState,
+  type GameState,
+  type NarrationEntry,
+  type PlayerState,
+} from "./gameState.js";
 
-export interface PlayerState {
-  id: string;
-  x: number;
-  y: number;
-  color: string;
-}
-
-export interface ArenaBounds {
-  width: number;
-  height: number;
-  size: number;
-}
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 const PORT = Number(process.env.PORT) || 4000;
 const ALLOWED_ORIGINS = (
@@ -23,12 +25,6 @@ const ALLOWED_ORIGINS = (
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
-
-const ARENA: ArenaBounds = {
-  width: 800,
-  height: 520,
-  size: 36,
-};
 
 const PLAYER_COLORS = [
   "#38bdf8", // sky
@@ -41,8 +37,11 @@ const PLAYER_COLORS = [
   "#f472b6", // pink
 ];
 
+const MAX_LOG_ENTRIES = 50;
 const players = new Map<string, PlayerState>();
+let gameState: GameState = createInitialGameState();
 let colorIndex = 0;
+let aiInFlight = false;
 
 function pickColor(): string {
   const used = new Set(Array.from(players.values(), (p) => p.color));
@@ -59,25 +58,63 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function shortId(id: string): string {
+  return id.slice(0, 4);
+}
+
 function createSpawnPosition(): { x: number; y: number } {
-  const maxX = ARENA.width - ARENA.size;
-  const maxY = ARENA.height - ARENA.size;
-  const padding = 60;
+  const baseX = ARENA.width / 2 - ARENA.size / 2;
+  const baseY = 390;
+  const jitterX = (Math.random() - 0.5) * 140;
+  const jitterY = (Math.random() - 0.5) * 60;
   return {
-    x: Math.round(padding + Math.random() * Math.max(0, maxX - padding * 2)),
-    y: Math.round(padding + Math.random() * Math.max(0, maxY - padding * 2)),
+    x: Math.round(clamp(baseX + jitterX, 280, ARENA.width - 260)),
+    y: Math.round(clamp(baseY + jitterY, 260, ARENA.height - ARENA.size - 28)),
   };
+}
+
+function isValidTargetName(targetName: string): boolean {
+  if (targetName === gameState.exitDoor.name) {
+    return true;
+  }
+  return gameState.objects.some((obj) => obj.name === targetName);
+}
+
+function appendLog(entry: NarrationEntry): void {
+  gameState.narrationLog.push(entry);
+  if (gameState.narrationLog.length > MAX_LOG_ENTRIES) {
+    gameState.narrationLog = gameState.narrationLog.slice(-MAX_LOG_ENTRIES);
+  }
 }
 
 const app = express();
 app.use(cors({ origin: ALLOWED_ORIGINS }));
 app.use(express.json());
 
+app.get("/", (_req, res) => {
+  res.json({
+    service: "AI Game Master Socket.io Server",
+    status: "ok",
+    clientUrl: ALLOWED_ORIGINS[0] ?? "http://localhost:3000",
+    endpoints: ["/health", "/state"],
+    players: players.size,
+    model: getActiveModelName(),
+  });
+});
+
 app.get("/health", (_req, res) => {
   res.json({
     status: "ok",
     players: players.size,
+    model: getActiveModelName(),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    doorUnlocked: gameState.doorUnlocked,
+    inventoryCount: gameState.inventory.length,
   });
+});
+
+app.get("/state", (_req, res) => {
+  res.json(gameState);
 });
 
 const httpServer = http.createServer(app);
@@ -105,6 +142,8 @@ io.on("connection", (socket) => {
     selfId: socket.id,
     players: Array.from(players.values()),
     bounds: ARENA,
+    gameState,
+    model: getActiveModelName(),
   });
 
   socket.broadcast.emit("player:joined", player);
@@ -142,6 +181,132 @@ io.on("connection", (socket) => {
     });
   });
 
+  socket.on("playerAction", async (payload: unknown) => {
+    if (typeof payload !== "object" || payload === null) {
+      return;
+    }
+
+    const { playerId, targetName, message } = payload as {
+      playerId?: unknown;
+      targetName?: unknown;
+      message?: unknown;
+    };
+
+    const resolvedPlayerId =
+      typeof playerId === "string" && playerId.trim().length > 0
+        ? playerId.trim()
+        : socket.id;
+    const cleanTarget = typeof targetName === "string" ? targetName.trim() : "";
+    const cleanMessage = typeof message === "string" ? message.trim().slice(0, 400) : "";
+
+    if (!cleanTarget || !isValidTargetName(cleanTarget)) {
+      socket.emit("action:error", {
+        error: "Invalid interaction target.",
+      });
+      return;
+    }
+
+    if (!cleanMessage) {
+      socket.emit("action:error", {
+        error: "Type an action or question before sending.",
+      });
+      return;
+    }
+
+    if (aiInFlight) {
+      socket.emit("action:error", {
+        error: "The Game Master is already resolving another action. Wait a moment.",
+      });
+      return;
+    }
+
+    const playerLabel = `#${shortId(resolvedPlayerId)}`;
+    aiInFlight = true;
+    io.emit("action:processing", {
+      active: true,
+      playerId: resolvedPlayerId,
+      playerLabel,
+      targetName: cleanTarget,
+    });
+
+    try {
+      const result = await askGameMaster({
+        gameState,
+        playerId: resolvedPlayerId,
+        playerLabel,
+        targetName: cleanTarget,
+        message: cleanMessage,
+      });
+
+      if (result.unlockedItem) {
+        const exists = gameState.inventory.some(
+          (item) => item.toLowerCase() === result.unlockedItem!.toLowerCase()
+        );
+        if (!exists) {
+          gameState.inventory.push(result.unlockedItem);
+        }
+      }
+
+      gameState.doorUnlocked = gameState.doorUnlocked || result.doorUnlocked;
+      gameState.npcMood = result.npcMood;
+
+      appendLog({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        playerId: resolvedPlayerId,
+        playerLabel,
+        targetName: cleanTarget,
+        message: cleanMessage,
+        narration: result.narration,
+        unlockedItem: result.unlockedItem,
+        doorUnlocked: gameState.doorUnlocked,
+        npcMood: result.npcMood,
+      });
+
+      console.log(
+        `[ai] ${playerLabel} -> ${cleanTarget}: "${cleanMessage}" | item=${result.unlockedItem ?? "none"} door=${gameState.doorUnlocked} mood=${result.npcMood}`
+      );
+
+      io.emit("gameStateUpdate", gameState);
+    } catch (err) {
+      const errMessage = err instanceof Error ? err.message : "Failed to reach AI Game Master.";
+      console.error("[ai error]", errMessage);
+
+      appendLog({
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        playerId: resolvedPlayerId,
+        playerLabel: "SYSTEM",
+        targetName: cleanTarget,
+        message: cleanMessage,
+        narration: `Comms static interrupted the Game Master: ${errMessage}`,
+        unlockedItem: null,
+        doorUnlocked: gameState.doorUnlocked,
+        npcMood: gameState.npcMood,
+      });
+
+      io.emit("gameStateUpdate", gameState);
+      socket.emit("action:error", { error: errMessage });
+    } finally {
+      aiInFlight = false;
+      io.emit("action:processing", {
+        active: false,
+        playerId: null,
+        playerLabel: null,
+        targetName: null,
+      });
+    }
+  });
+
+  socket.on("game:reset", () => {
+    if (aiInFlight) {
+      return;
+    }
+    gameState = createInitialGameState();
+    console.log(`[reset] triggered by ${socket.id}`);
+    io.emit("gameStateUpdate", gameState);
+  });
+
   socket.on("disconnect", (reason) => {
     players.delete(socket.id);
     socket.broadcast.emit("player:left", { id: socket.id });
@@ -151,4 +316,9 @@ io.on("connection", (socket) => {
 
 httpServer.listen(PORT, () => {
   console.log(`Socket.io server listening on http://localhost:${PORT}`);
+  console.log(
+    `Gemini model: ${getActiveModelName()} | API key configured: ${Boolean(
+      process.env.GEMINI_API_KEY?.trim()
+    )}`
+  );
 });
